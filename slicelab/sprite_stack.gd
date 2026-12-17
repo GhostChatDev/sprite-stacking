@@ -35,6 +35,7 @@ var load_error: String = ""
 
 
 func _ready() -> void:
+	texture_filter = CanvasItem.TEXTURE_FILTER_NEAREST   # slices stay crisp, never blurry
 	load_strip()
 
 
@@ -44,11 +45,11 @@ func load_strip() -> void:
 	## mid-frame: it fails loudly instead.
 	load_error = ""
 	loaded = false
-	if not ResourceLoader.exists(strip_path):
+	if not FileAccess.file_exists(strip_path):
 		load_error = "no strip at %s" % strip_path
 		push_error(load_error)
 		return
-	strip = load(strip_path) as Texture2D
+	strip = load_texture(strip_path)
 	if strip == null:
 		load_error = "could not load %s" % strip_path
 		push_error(load_error)
@@ -69,6 +70,25 @@ func load_strip() -> void:
 		return
 	loaded = true
 	queue_redraw()
+
+
+func load_texture(path: String) -> Texture2D:
+	## Load the strip as a texture. A fresh clone has no Godot import pass yet, so
+	## the .import sidecar is missing and load() fails on a PNG that is right
+	## there: fall back to reading the bytes and decoding them, then force
+	## nearest-neighbour filtering so slices stay crisp.
+	var res: Texture2D = null
+	if ResourceLoader.exists(path):
+		res = load(path) as Texture2D
+	if res == null:
+		var bytes := FileAccess.get_file_as_bytes(path)
+		if bytes.is_empty():
+			return null
+		var img := Image.new()
+		if img.load_png_from_buffer(bytes) != OK:
+			return null
+		res = ImageTexture.create_from_image(img)
+	return res
 
 
 func read_meta(path: String) -> Dictionary:

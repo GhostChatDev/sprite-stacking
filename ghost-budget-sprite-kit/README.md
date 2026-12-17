@@ -59,6 +59,9 @@ first build.
 
 ## Last build's numbers
 
+Run from a clean unzip of this folder — Python 3.12 with numpy 2.5.5 and pillow 13.0.0, Godot
+`v4.7.2.stable.official`:
+
 ```
 model     11x14x16, 804 solid voxels
 carved    843 voxels, missing 0, invented 39

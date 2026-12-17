@@ -192,5 +192,20 @@ small, ours, and honest.
 | B6 exports | planned | not started |
 | B7 as a service | planned | not started |
 
+Every row above was re-run from a clean unzip of the delivered zip, not from the working folder:
+
+```
+python3 build.py        -> result PASS, exit 0   (model 11x14x16, 804 solid voxels;
+                                                  strip 16 slices of 11x14 = 176x14)
+python3 -m pytest tests -> 15 passed, exit 0
+godot --headless ... --script res://test_sprite_stack.gd
+                        -> SMOKE: PASS (15 checks, 0 failed), exit 0
+```
+
+Installing the two Python packages is the only setup step: `python3 -m pip install numpy pillow`
+(it was not present on the first run here, and the build stopped with
+`ModuleNotFoundError: No module named 'numpy'` until it was installed).
+
 Not checked, in any step: a real phone, a real gamepad, a real Steam or store build, and how the
-stack looks in motion on a screen. The viewer has only been proved headless.
+stack looks in motion on a screen. The viewer has only been proved headless — nobody has opened
+`main.tscn` in a window yet.

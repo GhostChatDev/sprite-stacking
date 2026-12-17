@@ -18,7 +18,8 @@ const METRICS := {
 
 @export var strip_path: String = "res://art/rover_strip.png"
 @export var meta_path: String = "res://art/rover_strip.json"
-@export var scale: int = 4               # whole-number upscale, so pixels stay crisp
+@export var pixel_scale: int = 4         # whole-number upscale, so pixels stay crisp
+                                         # (not "scale": Node2D already owns that name)
 @export var turn_speed: float = 1.1      # radians a second when auto-spinning
 @export var spin: bool = true
 

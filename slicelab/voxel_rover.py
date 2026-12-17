@@ -74,7 +74,7 @@ def _box(
 
 def dune_rover() -> Model:
     """Build the rover. Sizes are in voxels, z = 0 is the ground."""
-    w, l, h = 11, 15, 18
+    w, l, h = 11, 14, 16  # tight to the model: no empty slice at either end
     rgb = np.zeros((h, l, w), dtype=np.int32)
 
     for y0 in (2, 10):  # two axles of two wheels

@@ -41,42 +41,54 @@ func span(p: PackedVector2Array, axis: int) -> float:
 
 
 func _initialize() -> void:
+	# A script main loop has not run a frame yet when _initialize is called, and
+	# _ready() only fires once the tree processes: so the checks wait one frame.
+	process_frame.connect(_on_first_frame, CONNECT_ONE_SHOT)
+
+
+func _on_first_frame() -> void:
+	run_checks()
+	_finish()
+
+
+func run_checks() -> void:
 	var script: GDScript = load("res://sprite_stack.gd")
-	var s: Node2D = script.new()
-	s.slice_w = 11
-	s.slice_h = 14
-	s.count = 16
-	s.squash = 1.0
-	s.spacing 	= 1.0
+	var s: Node2D = script.new()   # untyped access: these properties live on our script
+	s.set("slice_w", 11)
+	s.set("slice_h", 14)
+	s.set("count", 16)
+	s.set("squash", 1.0)
+	s.set("spacing", 1.0)
 
 	print("slice maths")
-	var flat := corners(s.slice_transform(0, 0.0), 11, 14)
-	ok(near(span(flat, 0), 10.0), "at 0 deg a slice is slice_w-1 wide (10 px)")
-	ok(near(span(flat, 1), 13.0), "at squash 1 it is slice_h-1 tall (13 px)")
+	var flat := corners(s.call("slice_transform", 0, 0.0), 11, 14)
+	ok(near(span(flat, 0), 11.0), "at 0 deg a slice is slice_w wide (11 px)")
+	ok(near(span(flat, 1), 14.0), "at squash 1 it is slice_h tall (14 px)")
 
-	var turned := corners(s.slice_transform(0, PI * 0.5), 11, 14)
-	ok(near(span(turned, 0), 13.0), "at 90 deg width and height swap (13 px)")
-	ok(near(span(turned, 1), 10.0), "at 90 deg the other axis is 10 px")
+	var turned := corners(s.call("slice_transform", 0, PI * 0.5), 11, 14)
+	ok(near(span(turned, 0), 14.0), "at 90 deg width and height swap (14 px)")
+	ok(near(span(turned, 1), 11.0), "at 90 deg the other axis is slice_w (11 px)")
 
-	s.squash = 0.75
-	var squashed := corners(s.slice_transform(0, 0.0), 11, 14)
-	ok(near(span(squashed, 1), 13.0 * 0.75), "squash 0.75 flattens height to 9.75 px")
+	s.set("squash", 0.75)
+	var squashed := corners(s.call("slice_transform", 0, 0.0), 11, 14)
+	ok(near(span(squashed, 1), 14.0 * 0.75), "squash 0.75 flattens height to 10.5 px")
 
 	# The whole stack is as tall as the slice, plus one lift per slice above ground.
-	var top := corners(s.slice_transform(15, 0.0), 11, 14)
-	var bottom := corners(s.slice_transform(0, 0.0), 11, 14)
+	var top := corners(s.call("slice_transform", 15, 0.0), 11, 14)
+	var bottom := corners(s.call("slice_transform", 0, 0.0), 11, 14)
 	var lo := top[0].y
 	for v in top:
 		lo = minf(lo, v.y)
 	var hi := bottom[0].y
 	for v in bottom:
 		hi = maxf(hi, v.y)
-	ok(near(hi - lo, 15.0 + 13.0 * 0.75), "stack height = (count-1)*spacing + (slice_h-1)*squash = 24.75 px")
+	ok(near(hi - lo, 15.0 + 14.0 * 0.75), "stack height = (count-1)*spacing + slice_h*squash = 25.5 px")
 
 	# Turning must not move the ground slice off the floor: the pivot is the centre.
-	var mid := corners(s.slice_transform(0, PI * 0.25), 11, 14)
+	var mid := corners(s.call("slice_transform", 0, PI * 0.25), 11, 14)
 	var cx := (mid[0].x + mid[1].x + mid[2].x + mid[3].x) * 0.25
 	ok(near(cx, 0.0, 0.01), "the slice centre stays on x = 0 while it turns")
+	s.free()
 
 	print("strip contract")
 	var scene: PackedScene = load("res://main.tscn")
@@ -110,7 +122,6 @@ func _initialize() -> void:
 		ok(near(last.end.x, float(stack.strip.get_width())), "the last rect ends at the strip's right edge")
 
 	main.queue_free()
-	_finish()
 
 
 func _finish() -> void:

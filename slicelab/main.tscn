@@ -14,7 +14,7 @@ script = ExtResource("1_main")
 [node name="stack" type="Node2D" parent="."]
 position = Vector2(320, 300)
 script = ExtResource("2_stack")
-scale = 4
+pixel_scale = 4
 turn_speed = 1.1
 spin = true
 

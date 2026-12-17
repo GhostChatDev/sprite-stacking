@@ -119,7 +119,7 @@ func draw_plan(at: float) -> Array:
 	var plan: Array = []
 	if not loaded:
 		return plan
-	var to_screen := Transform2D(Vector2(scale, 0), Vector2(0, scale), pivot())
+	var to_screen := Transform2D(Vector2(pixel_scale, 0), Vector2(0, pixel_scale), pivot())
 	for z in count:
 		plan.append({"rect": slice_rect(z), "xform": slice_transform(z, at) * to_screen})
 	return plan

@@ -107,6 +107,7 @@ if (Math.abs(det) > 1e-4) {
       if (depth > zBuf[row + sx]) { zBuf[row + sx] = depth; buf32[row + sx] = col; idBuf[row + sx] = partId; }
     }
   }
+  stage.markDirty(minX, minY, maxX, maxY);
 }
 ```
 
@@ -116,6 +117,6 @@ Because it shares `zBuf` and `idBuf`, overhanging bezels, hinged lids, or creepi
 
 Forward-splatting rotated 3D parts with a 5-pixel `+` cross fattens thin 2–3 px limbs/blades and cracks at steep tilts. Instead, import `scripts/runtime.js` (zero dependencies; runs in Browser Canvas, OffscreenCanvas, Node, Bun, and Skia):
 
-- **Watertight rendering, atlas & VFX:** `createStage`, `decodeStripVolume` (validates strip width/height), `decodeAtlasPart` (loads parts from `pack_rig_atlas()` shared sheets), `composeHierarchy` (recursive `parent -> child` transforms + visibility), `drawVolumeInverse` (`XY`/`XZ`/`YZ` chosen by max 2×2 Jacobian determinant, tight per-slice bounds culling, quadratic per-slice `swayX`/`swayY`, vertical `sliceSpread`), `drawProjectedShadow`, `decodeVfxStrip` + `blitVfxFrame` (depth-tested binary-alpha strips from `scripts/vfx.py`), and `applyOutlines`.
+- **Watertight rendering, atlas, cache & VFX:** `createStage` (dirty-rect tracking; call `stage.markDirty(x0, y0, x1, y1)` or set `stage._dirtyAll = true` after writing `zBuf`/`idBuf`/`shBuf`/`emiBuf` directly), `decodeStripVolume` (single-pass compact palette-indexed volume with `Int8` normals, per-axis tight slice bounds, lazy `.surf`/`.occ`/`.rgb`/`.norm` views), `decodeAtlasPart` (loads parts from `pack_rig_atlas()` shared sheets), `composeHierarchy` (recursive `parent -> child` transforms + visibility), `drawVolumeInverse` (front-to-back `XY`/`XZ`/`YZ` traversal with early-Z rejection, exact rotated-quad scanline clipping, 16.16 fixed-point DDA, local-space transposed lighting, cached cel-shading LUT, `swayX`/`swayY`, and `sliceSpread`), `createTurntableCache` + `bakeSpanSprite` + `blitCachedSprite` (lazy quantized-yaw opaque-span RLE cache with optional depth-tested blitting for hundreds of live spinning instances; run `applyOutlines` before depth-tested blitting of pre-outlined cached sprites), `drawProjectedShadow`, `decodeVfxStrip` + `blitVfxFrame` (depth-tested binary-alpha strips from `scripts/vfx.py`), and `applyOutlines`.
 - **Analytical limb IK & world-locked gait:** `solveLimbIK2` (quadrupeds/mechs/arms), `solveLimbIK3` (biological 8-legged spiders/insects with steep tarsi), `createGaitController` (world-space locked feet on `groundZ(x, y)` with zero foot-sliding + millisecond `stepEvents`), and `auditGait` (`maxStanceSlide === 0`, `minClearanceDeg`, `maxReach`).
 - **C2-smooth rigid-body motion & downwash physics:** `createMonotoneSpline` (Fritsch-Carlson cubic Hermite with zero overshoot), `stepRotorcraftCoupled` (acceleration-coupled cyclic pitch dip/flare + coordinated turn bank roll), `stepFlexibleProps` (2nd-order damped radial downwash + blast-wave prop bend springs), and `auditKinematics` (`maxTurnRateDeg`, `maxAccel`).

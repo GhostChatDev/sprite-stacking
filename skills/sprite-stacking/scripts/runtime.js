@@ -100,118 +100,337 @@ export function createStage(aw, ah) {
   const idBuf = new Uint16Array(n);
   const shBuf = new Uint8Array(n);
   const emiBuf = new Uint8Array(n);
-  return {
+  const stage = {
     aw, ah, buf32, zBuf, idBuf, shBuf, emiBuf,
+    dirtyX0: 0, dirtyY0: 0, dirtyX1: aw - 1, dirtyY1: ah - 1,
+    _dirtyAll: true,
+    markDirty(x0, y0, x1, y1) {
+      if (!(x0 <= x1 && y0 <= y1 && x1 >= 0 && y1 >= 0 && x0 < aw && y0 < ah)) return;
+      const ix0 = Math.floor(x0), iy0 = Math.floor(y0);
+      const ix1 = Math.ceil(x1), iy1 = Math.ceil(y1);
+      if (ix0 < stage.dirtyX0) stage.dirtyX0 = ix0 < 0 ? 0 : ix0;
+      if (iy0 < stage.dirtyY0) stage.dirtyY0 = iy0 < 0 ? 0 : iy0;
+      if (ix1 > stage.dirtyX1) stage.dirtyX1 = ix1 >= aw ? aw - 1 : ix1;
+      if (iy1 > stage.dirtyY1) stage.dirtyY1 = iy1 >= ah ? ah - 1 : iy1;
+    },
     clear(bgCol = packRgba(255, 255, 255)) {
       buf32.fill(bgCol);
-      zBuf.fill(-1e9);
-      idBuf.fill(0);
-      shBuf.fill(0);
-      emiBuf.fill(0);
+      const dw = stage.dirtyX1 - stage.dirtyX0 + 1;
+      const dh = stage.dirtyY1 - stage.dirtyY0 + 1;
+      if (stage._dirtyAll || (dw > 0 && dh > 0 && dw * dh > n * 0.25)) {
+        zBuf.fill(-1e9);
+        idBuf.fill(0);
+        shBuf.fill(0);
+        emiBuf.fill(0);
+      } else if (dw > 0 && dh > 0) {
+        const x0 = stage.dirtyX0, x1 = stage.dirtyX1 + 1;
+        for (let y = stage.dirtyY0; y <= stage.dirtyY1; y++) {
+          const r = y * aw;
+          zBuf.fill(-1e9, r + x0, r + x1);
+          idBuf.fill(0, r + x0, r + x1);
+          shBuf.fill(0, r + x0, r + x1);
+          emiBuf.fill(0, r + x0, r + x1);
+        }
+      }
+      stage.dirtyX0 = aw; stage.dirtyY0 = ah; stage.dirtyX1 = -1; stage.dirtyY1 = -1;
+      stage._dirtyAll = false;
     },
   };
+  return stage;
+}
+
+function buildCelLut(vol, amb, emiBoost) {
+  const { palRgb, palCount } = vol;
+  const lut = vol._celLut && vol._celLut.length === palCount * 5 ? vol._celLut : new Uint32Array(palCount * 5);
+  const b0 = 0.73 * amb, b1 = 0.87 * amb, b2 = 1.01 * amb, b3 = 1.14 * amb;
+  for (let p = 0; p < palCount; p++) {
+    const r = palRgb[p * 3], g = palRgb[p * 3 + 1], b = palRgb[p * 3 + 2];
+    const o = p * 5;
+    lut[o]     = (((255 << 24) | (clamp(Math.round(b * b0), 0, 255) << 16) | (clamp(Math.round(g * b0), 0, 255) << 8) | clamp(Math.round(r * b0), 0, 255)) >>> 0);
+    lut[o + 1] = (((255 << 24) | (clamp(Math.round(b * b1), 0, 255) << 16) | (clamp(Math.round(g * b1), 0, 255) << 8) | clamp(Math.round(r * b1), 0, 255)) >>> 0);
+    lut[o + 2] = (((255 << 24) | (clamp(Math.round(b * b2), 0, 255) << 16) | (clamp(Math.round(g * b2), 0, 255) << 8) | clamp(Math.round(r * b2), 0, 255)) >>> 0);
+    lut[o + 3] = (((255 << 24) | (clamp(Math.round(b * b3), 0, 255) << 16) | (clamp(Math.round(g * b3), 0, 255) << 8) | clamp(Math.round(r * b3), 0, 255)) >>> 0);
+    lut[o + 4] = (((255 << 24) | (Math.min(255, Math.round(b * emiBoost + 8)) << 16) | (Math.min(255, Math.round(g * emiBoost + 12)) << 8) | Math.min(255, Math.round(r * emiBoost + 16))) >>> 0);
+  }
+  vol._celLut = lut;
+  vol._celAmb = amb;
+  vol._celEmi = emiBoost;
+  return lut;
 }
 
 /**
  * Decode RGBA pixel buffer(s) of a horizontal slice strip into a compact typed 3D voxel volume.
- * `slices`: `{ width, height, data }` (ImageData or equivalent Uint8ClampedArray/Uint8Array view).
- * Validates `slices.width === w * h` and `slices.height === l` so mismatched strips fail loudly.
+ * Stores occupied voxels packed in a palette-indexed table with Int8 normals (no 12 B/voxel
+ * Float32 grid for empty air); legacy `.occ`/`.rgb`/`.norm`/`.mat`/`.emi` views are materialized
+ * lazily on demand for backward compatibility.
  */
 export function decodeStripVolume(slices, meta, { normals = null, materials = null, emissive = null, yOffset = 0, isAtlas = false } = {}) {
   const { w, l, h } = meta;
-  if (!isAtlas && yOffset === 0 && (slices.width !== w * h || slices.height !== l)) {
-    throw new Error(`Strip mismatch for ${meta.name || "part"}: got ${slices.width}x${slices.height}, expected ${w * h}x${l}`);
+  const label = meta.name || "part";
+  if (!Number.isInteger(w) || !Number.isInteger(l) || !Number.isInteger(h) || w < 0 || l < 0 || h < 0) {
+    throw new RangeError(`Invalid volume dimensions for ${label}: ${w}x${l}x${h}`);
   }
-  if (slices.width < w * h || yOffset + l > slices.height) {
-    throw new Error(`Atlas row out of bounds for ${meta.name || "part"}: need ${w * h}x(${yOffset}+${l}), atlas is ${slices.width}x${slices.height}`);
+  if (!Number.isInteger(yOffset) || yOffset < 0) {
+    throw new RangeError(`Invalid yOffset for ${label}: ${yOffset}`);
+  }
+  if (!isAtlas && yOffset === 0 && (slices.width !== w * h || slices.height !== l)) {
+    throw new Error(`Strip mismatch for ${label}: got ${slices.width}x${slices.height}, expected ${w * h}x${l}`);
+  }
+  if (!(slices.width >= w * h) || !(yOffset + l <= slices.height)) {
+    throw new Error(`Atlas row out of bounds for ${label}: need ${w * h}x(${yOffset}+${l}), atlas is ${slices.width}x${slices.height}`);
+  }
+  const n = w * l * h;
+  const sw = slices.width;
+  const minBytes = n > 0 ? (yOffset + l) * sw * 4 : 0;
+  for (const [img, tag] of [[slices, "slices"], [normals, "normals"], [materials, "materials"], [emissive, "emissive"]]) {
+    if (!img) continue;
+    if (img.width !== sw || !(img.height >= yOffset + l)) {
+      throw new Error(`${tag} mismatch for ${label}: got ${img.width}x${img.height}`);
+    }
+    if (minBytes > 0 && !(img.data && img.data.length >= minBytes)) {
+      throw new RangeError(`${tag} buffer too short for ${label}`);
+    }
   }
   const sD = slices.data;
   const nD = normals ? normals.data : null;
   const mD = materials ? materials.data : null;
   const eD = emissive ? emissive.data : null;
-  const sw = slices.width;
-  const n = w * l * h;
   const strideZ = l * w;
 
-  const occ = new Uint8Array(n);
-  const rgb = new Uint8Array(n * 3);
-  const norm = new Float32Array(n * 3);
-  const mat = new Uint8Array(n);
-  const emi = new Uint8Array(n);
   const sliceBounds = new Int16Array(h * 4);
   const sliceNonEmpty = new Uint8Array(h);
+  const boundsXZ = new Int16Array(l * 4);
+  const nonEmptyXZ = new Uint8Array(l);
+  const boundsYZ = new Int16Array(w * 4);
+  const nonEmptyYZ = new Uint8Array(w);
+  for (let y = 0; y < l; y++) { const o = y * 4; boundsXZ[o] = w; boundsXZ[o + 1] = -1; boundsXZ[o + 2] = h; boundsXZ[o + 3] = -1; }
+  for (let x = 0; x < w; x++) { const o = x * 4; boundsYZ[o] = l; boundsYZ[o + 1] = -1; boundsYZ[o + 2] = h; boundsYZ[o + 3] = -1; }
+
+  // Single-pass decode: dense 1-based voxel lookup (Uint16, promoted to Int32 only if >= 65535)
+  // + deduplicated RGB palette (with 1-entry run cache) + per-axis tight slice bounds.
+  let voxId = new Uint16Array(n);
+  let cap = Math.min(n + 1, Math.max(256, (n >> 2) + 16));
+  let vPalBuf = new Uint32Array(cap);
+  let vNormBuf = nD ? new Int8Array(cap * 3) : null;
+  let vMetaBuf = (mD || eD) ? new Uint8Array(cap) : null;
+  const grow = () => {
+    const nCap = Math.min(n + 1, cap * 2);
+    const np = new Uint32Array(nCap); np.set(vPalBuf); vPalBuf = np;
+    if (vNormBuf) { const nn = new Int8Array(nCap * 3); nn.set(vNormBuf); vNormBuf = nn; }
+    if (vMetaBuf) { const nm = new Uint8Array(nCap); nm.set(vMetaBuf); vMetaBuf = nm; }
+    cap = nCap;
+  };
+  const palMap = new Map();
+  const palList = [];
+  let lastKey = -1, lastPid = 0;
+  let nextId = 1;
+  let hasSpec = false;
+  let hasEmi = false;
+  const nScale = 127 / 127.5;
 
   for (let z = 0; z < h; z++) {
     let x0 = w, x1 = -1, y0 = l, y1 = -1;
     const xOff = z * w, zB = z * strideZ;
     for (let y = 0; y < l; y++) {
       const rImg = (yOffset + y) * sw + xOff, rVol = zB + y * w;
+      const xzO = y * 4;
+      let rx0 = boundsXZ[xzO], rx1 = boundsXZ[xzO + 1];
+      let rz0 = boundsXZ[xzO + 2], rz1 = boundsXZ[xzO + 3];
       for (let x = 0; x < w; x++) {
         const pi = (rImg + x) * 4;
-        if (sD[pi + 3] > 127) {
-          const vi = rVol + x, ri = vi * 3;
-          occ[vi] = 1;
-          rgb[ri] = sD[pi]; rgb[ri + 1] = sD[pi + 1]; rgb[ri + 2] = sD[pi + 2];
-          if (nD) {
-            norm[ri] = nD[pi] / 127.5 - 1;
-            norm[ri + 1] = nD[pi + 1] / 127.5 - 1;
-            norm[ri + 2] = nD[pi + 2] / 127.5 - 1;
-          } else {
-            norm[ri] = 0; norm[ri + 1] = 0; norm[ri + 2] = 1;
-          }
-          mat[vi] = mD ? Math.min(3, Math.round(mD[pi] / 85)) : 0;
-          emi[vi] = (eD && eD[pi + 3] > 127) ? 1 : 0;
-          if (x < x0) x0 = x;
-          if (x > x1) x1 = x;
-          if (y < y0) y0 = y;
-          if (y > y1) y1 = y;
+        if (!(sD[pi + 3] > 127)) continue;
+        if (nextId === 65535 && voxId instanceof Uint16Array) {
+          const wide = new Int32Array(n); wide.set(voxId); voxId = wide;
         }
+        if (nextId >= cap) grow();
+        const sid = nextId++;
+        voxId[rVol + x] = sid;
+        const r8 = sD[pi], g8 = sD[pi + 1], b8 = sD[pi + 2];
+        const key = (r8 << 16) | (g8 << 8) | b8;
+        let pid;
+        if (key === lastKey) {
+          pid = lastPid;
+        } else {
+          pid = palMap.get(key);
+          if (pid === undefined) {
+            pid = palList.length / 3;
+            palMap.set(key, pid);
+            palList.push(r8, g8, b8);
+          }
+          lastKey = key; lastPid = pid;
+        }
+        vPalBuf[sid] = pid;
+        if (vNormBuf) {
+          const ni = sid * 3;
+          vNormBuf[ni] = Math.round(nD[pi] * nScale - 127);
+          vNormBuf[ni + 1] = Math.round(nD[pi + 1] * nScale - 127);
+          vNormBuf[ni + 2] = Math.round(nD[pi + 2] * nScale - 127);
+        }
+        if (vMetaBuf) {
+          const mv = mD ? (mD[pi] < 43 ? 0 : mD[pi] < 128 ? 1 : mD[pi] < 213 ? 2 : 3) : 0;
+          const ev = (eD && eD[pi + 3] > 127) ? 1 : 0;
+          if (mv > 0) hasSpec = true;
+          if (ev) hasEmi = true;
+          vMetaBuf[sid] = mv | (ev << 2);
+        }
+        if (x < x0) x0 = x;
+        if (x > x1) x1 = x;
+        if (y < y0) y0 = y;
+        if (y > y1) y1 = y;
+        if (x < rx0) rx0 = x;
+        if (x > rx1) rx1 = x;
+        if (z < rz0) rz0 = z;
+        if (z > rz1) rz1 = z;
+        const yzO = x * 4;
+        if (y < boundsYZ[yzO]) boundsYZ[yzO] = y;
+        if (y > boundsYZ[yzO + 1]) boundsYZ[yzO + 1] = y;
+        if (z < boundsYZ[yzO + 2]) boundsYZ[yzO + 2] = z;
+        if (z > boundsYZ[yzO + 3]) boundsYZ[yzO + 3] = z;
       }
+      boundsXZ[xzO] = rx0; boundsXZ[xzO + 1] = rx1; boundsXZ[xzO + 2] = rz0; boundsXZ[xzO + 3] = rz1;
     }
-    sliceBounds[z * 4] = x0;
-    sliceBounds[z * 4 + 1] = x1;
-    sliceBounds[z * 4 + 2] = y0;
-    sliceBounds[z * 4 + 3] = y1;
+    const zO = z * 4;
+    sliceBounds[zO] = x0; sliceBounds[zO + 1] = x1; sliceBounds[zO + 2] = y0; sliceBounds[zO + 3] = y1;
     sliceNonEmpty[z] = x1 >= x0 ? 1 : 0;
   }
+  for (let y = 0; y < l; y++) nonEmptyXZ[y] = boundsXZ[y * 4 + 1] >= boundsXZ[y * 4] ? 1 : 0;
+  for (let x = 0; x < w; x++) nonEmptyYZ[x] = boundsYZ[x * 4 + 1] >= boundsYZ[x * 4] ? 1 : 0;
 
-  // Exposed surface points (used for fast ground-shadow projection & grazing fallback)
-  const sxL = [], syL = [], szL = [], viL = [];
-  for (let z = 0; z < h; z++) {
-    if (!sliceNonEmpty[z]) continue;
-    const zB = z * strideZ;
-    const x0 = sliceBounds[z * 4], x1 = sliceBounds[z * 4 + 1];
-    const y0 = sliceBounds[z * 4 + 2], y1 = sliceBounds[z * 4 + 3];
-    for (let y = y0; y <= y1; y++) {
-      const rVol = zB + y * w;
-      for (let x = x0; x <= x1; x++) {
-        const vi = rVol + x;
-        if (!occ[vi]) continue;
-        if (
-          x === 0 || x === w - 1 || y === 0 || y === l - 1 || z === 0 || z === h - 1 ||
-          !occ[vi - 1] || !occ[vi + 1] || !occ[vi - w] || !occ[vi + w] ||
-          !occ[vi - strideZ] || !occ[vi + strideZ]
-        ) {
-          sxL.push(x); syL.push(y); szL.push(z); viL.push(vi);
-        }
-      }
-    }
-  }
+  const occCount = nextId - 1;
+  const palCount = palList.length / 3;
+  const palRgb = new Uint8Array(palList);
+  const vPal = palCount <= 255 ? new Uint8Array(nextId) : (palCount <= 65535 ? new Uint16Array(nextId) : new Uint32Array(nextId));
+  for (let i = 1; i < nextId; i++) vPal[i] = vPalBuf[i];
+  const vNorm = vNormBuf ? vNormBuf.slice(0, nextId * 3) : null;
+  const vMeta = vMetaBuf ? vMetaBuf.slice(0, nextId) : null;
 
-  return {
+  vPalBuf = null; vNormBuf = null; vMetaBuf = null;
+
+  const vol = {
     name: meta.name || "part",
-    w, l, h, strideZ,
+    w, l, h, strideZ, occCount, palCount, palRgb,
     offset: meta.offset || [0, 0, 0],
     pivot: meta.pivot || [(w - 1) * 0.5, (l - 1) * 0.5, 0],
-    occ, rgb, norm, mat, emi, sliceBounds, sliceNonEmpty,
-    surf: {
-      count: viL.length,
-      x: new Float32Array(sxL),
-      y: new Float32Array(syL),
-      z: new Float32Array(szL),
-      vi: new Int32Array(viL),
-    },
+    voxId, vPal, vNorm, vMeta, hasSpec, hasEmi,
+    sliceBounds, sliceNonEmpty, boundsXZ, nonEmptyXZ, boundsYZ, nonEmptyYZ,
+    _celLut: null, _celAmb: NaN, _celEmi: NaN,
+    _lazyOcc: null, _lazyRgb: null, _lazyNorm: null, _lazyMat: null, _lazyEmi: null, _lazySurf: null,
   };
+  return attachLazyVolumeViews(vol);
+}
+
+// Kept out of decodeStripVolume so V8's shared closure context cannot retain decode scratch buffers.
+function attachLazyVolumeViews(vol) {
+  const { w, l, h, strideZ, voxId, vPal, vNorm, vMeta, palRgb, sliceBounds, sliceNonEmpty } = vol;
+  const n = w * l * h;
+  Object.defineProperties(vol, {
+    surf: {
+      enumerable: true,
+      configurable: true,
+      get() {
+        if (!vol._lazySurf) {
+          const sxL = [], syL = [], szL = [], viL = [];
+          for (let z = 0; z < h; z++) {
+            if (!sliceNonEmpty[z]) continue;
+            const zB = z * strideZ, zO = z * 4;
+            const x0 = sliceBounds[zO], x1 = sliceBounds[zO + 1], y0 = sliceBounds[zO + 2], y1 = sliceBounds[zO + 3];
+            for (let y = y0; y <= y1; y++) {
+              const rVol = zB + y * w;
+              for (let x = x0; x <= x1; x++) {
+                const vi = rVol + x;
+                if (!voxId[vi]) continue;
+                if (
+                  x === 0 || x === w - 1 || y === 0 || y === l - 1 || z === 0 || z === h - 1 ||
+                  !voxId[vi - 1] || !voxId[vi + 1] || !voxId[vi - w] || !voxId[vi + w] ||
+                  !voxId[vi - strideZ] || !voxId[vi + strideZ]
+                ) {
+                  sxL.push(x); syL.push(y); szL.push(z); viL.push(vi);
+                }
+              }
+            }
+          }
+          vol._lazySurf = { count: sxL.length, x: new Float32Array(sxL), y: new Float32Array(syL), z: new Float32Array(szL), vi: new Int32Array(viL) };
+        }
+        return vol._lazySurf;
+      },
+    },
+    occ: {
+      enumerable: true,
+      configurable: true,
+      get() {
+        if (!vol._lazyOcc) {
+          const out = new Uint8Array(n);
+          for (let i = 0; i < n; i++) if (voxId[i]) out[i] = 1;
+          vol._lazyOcc = out;
+        }
+        return vol._lazyOcc;
+      },
+    },
+    rgb: {
+      enumerable: true,
+      configurable: true,
+      get() {
+        if (!vol._lazyRgb) {
+          const out = new Uint8Array(n * 3);
+          for (let i = 0; i < n; i++) {
+            const sid = voxId[i];
+            if (!sid) continue;
+            const po = vPal[sid] * 3, ri = i * 3;
+            out[ri] = palRgb[po]; out[ri + 1] = palRgb[po + 1]; out[ri + 2] = palRgb[po + 2];
+          }
+          vol._lazyRgb = out;
+        }
+        return vol._lazyRgb;
+      },
+    },
+    norm: {
+      enumerable: true,
+      configurable: true,
+      get() {
+        if (!vol._lazyNorm) {
+          const out = new Float32Array(n * 3);
+          for (let i = 0; i < n; i++) {
+            const sid = voxId[i];
+            if (!sid) continue;
+            const ri = i * 3;
+            if (vNorm) {
+              const ni = sid * 3;
+              out[ri] = vNorm[ni] / 127; out[ri + 1] = vNorm[ni + 1] / 127; out[ri + 2] = vNorm[ni + 2] / 127;
+            } else {
+              out[ri + 2] = 1;
+            }
+          }
+          vol._lazyNorm = out;
+        }
+        return vol._lazyNorm;
+      },
+    },
+    mat: {
+      enumerable: true,
+      configurable: true,
+      get() {
+        if (!vol._lazyMat) {
+          const out = new Uint8Array(n);
+          if (vMeta) for (let i = 0; i < n; i++) { const sid = voxId[i]; if (sid) out[i] = vMeta[sid] & 3; }
+          vol._lazyMat = out;
+        }
+        return vol._lazyMat;
+      },
+    },
+    emi: {
+      enumerable: true,
+      configurable: true,
+      get() {
+        if (!vol._lazyEmi) {
+          const out = new Uint8Array(n);
+          if (vMeta) for (let i = 0; i < n; i++) { const sid = voxId[i]; if (sid) out[i] = (vMeta[sid] >> 2) & 1; }
+          vol._lazyEmi = out;
+        }
+        return vol._lazyEmi;
+      },
+    },
+  });
+  return vol;
 }
 
 /**
@@ -303,185 +522,289 @@ export function makeLight(keyDir = [-0.52, -0.40, 0.75], squash = 0.68, { ambien
   return { lx, ly, lz, hx: hx0 / hl, hy: hy0 / hl, hz: hz0 / hl, sinE, cosE, ambient, emissiveBoost };
 }
 
+function rasterSlicePlane(
+  stage, vol, M, bx, by, bz, partId,
+  originX, originY, squash, lift, light, shadeFn,
+  uCol, vCol, sCol, sLen, sStep, strideU, strideV, strideS,
+  boundsArr, nonEmptyArr, isSpread, spreadZ0, sliceSpread, hasSway, swayX, swayY, swayPow,
+) {
+  const { aw, ah, buf32, zBuf, idBuf, emiBuf } = stage;
+  const { voxId, vPal, vNorm, vMeta, palRgb, hasSpec, hasEmi } = vol;
+  const { sinE, cosE } = light;
+  const A11 = M[uCol], A12 = M[vCol];
+  const A21 = M[3 + uCol] * squash - M[6 + uCol] * lift;
+  const A22 = M[3 + vCol] * squash - M[6 + vCol] * lift;
+  const det = A11 * A22 - A12 * A21;
+  if (Math.abs(det) < 0.08) return;
+  const invDet = 1.0 / det;
+
+  const duDx = A22 * invDet, duDy = -A12 * invDet;
+  const dvDx = -A21 * invDet, dvDy = A11 * invDet;
+  const ddDu = M[3 + uCol] * cosE + M[6 + uCol] * sinE;
+  const ddDv = M[3 + vCol] * cosE + M[6 + vCol] * sinE;
+  const ddDx = ddDu * duDx + ddDv * dvDx;
+  const ddDy = ddDu * duDy + ddDv * dvDy;
+  const ddDs = M[3 + sCol] * cosE + M[6 + sCol] * sinE;
+
+  const duDxFp = Math.round(duDx * 65536);
+  const dvDxFp = Math.round(dvDx * 65536);
+
+  // Traverse front-to-back along slice axis so early-Z rejects occluded interior slices before reading voxel data
+  const steps = Math.floor((sLen - 0.01) / sStep);
+  const reverse = ddDs >= 0;
+  const sStart = reverse ? steps : 0;
+  const sEnd = reverse ? -1 : steps + 1;
+  const sDir = reverse ? -1 : 1;
+  const invS = 1.0 / Math.max(1, sLen - 1);
+
+  const isDefaultShade = shadeFn === defaultShadeVoxel;
+  const amb = light.ambient ?? 1.0;
+  const emiBoost = light.emissiveBoost ?? 1.12;
+  const celLut = isDefaultShade
+    ? ((vol._celAmb === amb && vol._celEmi === emiBoost && vol._celLut) ? vol._celLut : buildCelLut(vol, amb, emiBoost))
+    : null;
+
+  // Hoist light & half vectors into local voxel space once per instance (dot(M*n, l) == dot(n, M^T*l))
+  const inv127 = 1 / 127;
+  const llx = (M[0] * light.lx + M[3] * light.ly + M[6] * light.lz) * inv127;
+  const lly = (M[1] * light.lx + M[4] * light.ly + M[7] * light.lz) * inv127;
+  const llz = (M[2] * light.lx + M[5] * light.ly + M[8] * light.lz) * inv127;
+  const lhx = (M[0] * light.hx + M[3] * light.hy + M[6] * light.hz) * inv127;
+  const lhy = (M[1] * light.hx + M[4] * light.hy + M[7] * light.hz) * inv127;
+  const lhz = (M[2] * light.hx + M[5] * light.hy + M[8] * light.hz) * inv127;
+  const flatNdl = M[2] * light.lx + M[5] * light.ly + M[8] * light.lz;
+  const flatNdh = M[2] * light.hx + M[5] * light.hy + M[8] * light.hz;
+  const flatBand = flatNdl > 0.52 ? 3 : flatNdl > 0.12 ? 2 : flatNdl > -0.34 ? 1 : 0;
+  const padX = 0.5 * (Math.abs(A11) + Math.abs(A12));
+  const padY = 0.5 * (Math.abs(A21) + Math.abs(A22));
+
+  let dMinX = aw, dMinY = ah, dMaxX = -1, dMaxY = -1;
+  const fastFlatMatte = isDefaultShade && !vNorm && !hasSpec && !hasEmi;
+  const fastMatte = isDefaultShade && !hasSpec && !hasEmi;
+  const b0 = 0.73 * amb, b1 = 0.87 * amb, b2 = 1.01 * amb, b3 = 1.14 * amb;
+  const mS0 = M[sCol], mS1 = M[3 + sCol], mS2 = M[6 + sCol];
+
+  for (let si = sStart; si !== sEnd; si += sDir) {
+    const sf = si * sStep;
+    const s = Math.min(sLen - 1, Math.floor(sf));
+    if (!nonEmptyArr[s]) continue;
+    const bOff = s * 4;
+    const u0 = boundsArr[bOff], u1 = boundsArr[bOff + 1];
+    const v0 = boundsArr[bOff + 2], v1 = boundsArr[bOff + 3];
+    const sBase = s * strideS;
+    const depthBias = (sStep < 0.9 && (sf - s) > 0.25) ? -0.25 : 0.0;
+
+    let swDx = 0, swDy = 0;
+    if (hasSway) {
+      const kSw = Math.pow(sf * invS, swayPow);
+      swDx = swayX * kSw;
+      swDy = swayY * kSw;
+    }
+    const wx0 = bx + mS0 * sf + swDx;
+    const wy0 = by + mS1 * sf + swDy;
+    let wz0 = bz + mS2 * sf;
+    if (isSpread) wz0 = spreadZ0 + (wz0 - spreadZ0) * sliceSpread;
+
+    const sx0 = originX + wx0;
+    const sy0 = originY + wy0 * squash - wz0 * lift;
+    const d0 = wy0 * cosE + wz0 * sinE + depthBias;
+
+    const c0x = sx0 + A11 * u0 + A12 * v0, c0y = sy0 + A21 * u0 + A22 * v0;
+    const c1x = sx0 + A11 * u1 + A12 * v0, c1y = sy0 + A21 * u1 + A22 * v0;
+    const c2x = sx0 + A11 * u0 + A12 * v1, c2y = sy0 + A21 * u0 + A22 * v1;
+    const c3x = sx0 + A11 * u1 + A12 * v1, c3y = sy0 + A21 * u1 + A22 * v1;
+    const minX = Math.max(1, Math.floor(Math.min(c0x, c1x, c2x, c3x) - padX));
+    const maxX = Math.min(aw - 2, Math.ceil(Math.max(c0x, c1x, c2x, c3x) + padX));
+    const minY = Math.max(1, Math.floor(Math.min(c0y, c1y, c2y, c3y) - padY));
+    const maxY = Math.min(ah - 2, Math.ceil(Math.max(c0y, c1y, c2y, c3y) + padY));
+    if (minX > maxX || minY > maxY) continue;
+    if (minX < dMinX) dMinX = minX;
+    if (minY < dMinY) dMinY = minY;
+    if (maxX > dMaxX) dMaxX = maxX;
+    if (maxY > dMaxY) dMaxY = maxY;
+
+    const fullId = (partId << 7) | (isSpread ? (s & 127) : 0);
+    const uLo = u0 - 0.5, uHi = u1 + 0.5;
+    const vLo = v0 - 0.5, vHi = v1 + 0.5;
+    const uMinFp = u0 * 65536, uMaxFp = (u1 + 1) * 65536 - 1;
+    const vMinFp = v0 * 65536, vMaxFp = (v1 + 1) * 65536 - 1;
+
+    let uRow = duDx * (minX - sx0) + duDy * (minY - sy0);
+    let vRow = dvDx * (minX - sx0) + dvDy * (minY - sy0);
+    let dRow = d0 + ddDx * (minX - sx0) + ddDy * (minY - sy0);
+
+    for (let py = minY; py <= maxY; py++, uRow += duDy, vRow += dvDy, dRow += ddDy) {
+      let xA = minX, xB = maxX;
+      if (duDx > 1e-7) {
+        const a = minX + Math.ceil((uLo - uRow) / duDx - 1e-9);
+        const b = minX + Math.floor((uHi - uRow) / duDx + 1e-9);
+        if (a > xA) xA = a;
+        if (b < xB) xB = b;
+      } else if (duDx < -1e-7) {
+        const a = minX + Math.ceil((uHi - uRow) / duDx - 1e-9);
+        const b = minX + Math.floor((uLo - uRow) / duDx + 1e-9);
+        if (a > xA) xA = a;
+        if (b < xB) xB = b;
+      } else if (uRow < uLo || uRow > uHi) continue;
+      if (xA > xB) continue;
+
+      if (dvDx > 1e-7) {
+        const a = minX + Math.ceil((vLo - vRow) / dvDx - 1e-9);
+        const b = minX + Math.floor((vHi - vRow) / dvDx + 1e-9);
+        if (a > xA) xA = a;
+        if (b < xB) xB = b;
+      } else if (dvDx < -1e-7) {
+        const a = minX + Math.ceil((vHi - vRow) / dvDx - 1e-9);
+        const b = minX + Math.floor((vLo - vRow) / dvDx + 1e-9);
+        if (a > xA) xA = a;
+        if (b < xB) xB = b;
+      } else if (vRow < vLo || vRow > vHi) continue;
+      if (xA > xB) continue;
+
+      const skip = xA - minX;
+      let uFp = Math.floor((uRow + duDx * skip + 0.5) * 65536);
+      let vFp = Math.floor((vRow + dvDx * skip + 0.5) * 65536);
+      let depth = dRow + ddDx * skip;
+      if (!Number.isFinite(uFp) || !Number.isFinite(vFp)) continue;
+      // Trim endpoints in fixed-point space so DDA rounding and half-open +0.5 edges never index outside [u0..u1, v0..v1].
+      while (xA <= xB && (uFp < uMinFp || uFp > uMaxFp || vFp < vMinFp || vFp > vMaxFp)) {
+        if ((uFp < uMinFp && duDxFp <= 0) || (uFp > uMaxFp && duDxFp >= 0) ||
+            (vFp < vMinFp && dvDxFp <= 0) || (vFp > vMaxFp && dvDxFp >= 0)) { xA = xB + 1; break; }
+        xA++; uFp += duDxFp; vFp += dvDxFp; depth += ddDx;
+      }
+      while (xB >= xA) {
+        const span = xB - xA;
+        const uE = uFp + duDxFp * span, vE = vFp + dvDxFp * span;
+        if (uE >= uMinFp && uE <= uMaxFp && vE >= vMinFp && vE <= vMaxFp) break;
+        xB--;
+      }
+      if (xA > xB) continue;
+      const row = py * aw;
+      const idxEnd = row + xB;
+
+      if (fastFlatMatte) {
+        for (let idx = row + xA; idx <= idxEnd; idx++, uFp += duDxFp, vFp += dvDxFp, depth += ddDx) {
+          if (!(depth > zBuf[idx])) continue;
+          const sid = voxId[sBase + (uFp >> 16) * strideU + (vFp >> 16) * strideV];
+          if (!sid) continue;
+          zBuf[idx] = depth;
+          buf32[idx] = celLut[vPal[sid] * 5 + flatBand];
+          idBuf[idx] = fullId;
+          emiBuf[idx] = 0;
+        }
+      } else if (fastMatte) {
+        for (let idx = row + xA; idx <= idxEnd; idx++, uFp += duDxFp, vFp += dvDxFp, depth += ddDx) {
+          if (!(depth > zBuf[idx])) continue;
+          const sid = voxId[sBase + (uFp >> 16) * strideU + (vFp >> 16) * strideV];
+          if (!sid) continue;
+          zBuf[idx] = depth;
+          const ni = sid * 3;
+          const ndl = vNorm[ni] * llx + vNorm[ni + 1] * lly + vNorm[ni + 2] * llz;
+          const band = ndl > 0.52 ? 3 : ndl > 0.12 ? 2 : ndl > -0.34 ? 1 : 0;
+          buf32[idx] = celLut[vPal[sid] * 5 + band];
+          idBuf[idx] = fullId;
+          emiBuf[idx] = 0;
+        }
+      } else if (isDefaultShade) {
+        for (let idx = row + xA; idx <= idxEnd; idx++, uFp += duDxFp, vFp += dvDxFp, depth += ddDx) {
+          if (!(depth > zBuf[idx])) continue;
+          const sid = voxId[sBase + (uFp >> 16) * strideU + (vFp >> 16) * strideV];
+          if (!sid) continue;
+          zBuf[idx] = depth;
+          idBuf[idx] = fullId;
+          const md = vMeta ? vMeta[sid] : 0;
+          const pIdx = vPal[sid];
+          if (md & 4) {
+            buf32[idx] = celLut[pIdx * 5 + 4];
+            emiBuf[idx] = 1;
+            continue;
+          }
+          let band = flatBand;
+          let ndh = flatNdh;
+          if (vNorm) {
+            const ni = sid * 3;
+            const nx = vNorm[ni], ny = vNorm[ni + 1], nz = vNorm[ni + 2];
+            const ndl = nx * llx + ny * lly + nz * llz;
+            band = ndl > 0.52 ? 3 : ndl > 0.12 ? 2 : ndl > -0.34 ? 1 : 0;
+            ndh = nx * lhx + ny * lhy + nz * lhz;
+          }
+          let spec = 0;
+          const mv = md & 3;
+          if (mv > 0) {
+            if (mv === 1 && ndh > 0.85) spec = 18;
+            else if (mv === 2 && ndh > 0.80) spec = ndh > 0.90 ? 50 : 22;
+            else if (mv === 3 && ndh > 0.88) spec = 48;
+          }
+          if (spec === 0) {
+            buf32[idx] = celLut[pIdx * 5 + band];
+          } else {
+            const cel = band === 3 ? b3 : band === 2 ? b2 : band === 1 ? b1 : b0;
+            const po = pIdx * 3;
+            const rr = Math.min(255, Math.max(0, (palRgb[po] * cel + spec + 0.5) | 0));
+            const gg = Math.min(255, Math.max(0, (palRgb[po + 1] * cel + spec * 0.98 + 0.5) | 0));
+            const bb = Math.min(255, Math.max(0, (palRgb[po + 2] * cel + spec * 1.02 + 0.5) | 0));
+            buf32[idx] = (0xff000000 | (bb << 16) | (gg << 8) | rr) >>> 0;
+          }
+          emiBuf[idx] = 0;
+        }
+      } else {
+        for (let idx = row + xA; idx <= idxEnd; idx++, uFp += duDxFp, vFp += dvDxFp, depth += ddDx) {
+          if (!(depth > zBuf[idx])) continue;
+          const sid = voxId[sBase + (uFp >> 16) * strideU + (vFp >> 16) * strideV];
+          if (!sid) continue;
+          zBuf[idx] = depth;
+          idBuf[idx] = fullId;
+          const po = vPal[sid] * 3;
+          let nx = 0, ny = 0, nz = 1;
+          if (vNorm) { const ni = sid * 3; nx = vNorm[ni] * inv127; ny = vNorm[ni + 1] * inv127; nz = vNorm[ni + 2] * inv127; }
+          const wnx = M[0] * nx + M[1] * ny + M[2] * nz;
+          const wny = M[3] * nx + M[4] * ny + M[5] * nz;
+          const wnz = M[6] * nx + M[7] * ny + M[8] * nz;
+          const md = vMeta ? vMeta[sid] : 0;
+          const ev = (md >> 2) & 1;
+          buf32[idx] = shadeFn(palRgb[po], palRgb[po + 1], palRgb[po + 2], wnx, wny, wnz, md & 3, ev, light);
+          emiBuf[idx] = ev;
+        }
+      }
+    }
+  }
+  if (dMaxX >= dMinX && stage.markDirty) stage.markDirty(dMinX - 1, dMinY - 1, dMaxX + 1, dMaxY + 1);
+}
+
 /**
  * Watertight multi-axis inverse-mapped rasterizer into `stage`'s shared depth buffer.
- * Supports arbitrary 3D rotation `M`, tight per-slice bounds culling, vertical `sliceSpread`,
- * and quadratic per-slice wind/downwash bending (`swayX`, `swayY`).
+ * Uses front-to-back slice traversal with early-Z rejection, exact rotated-quad scanline clipping,
+ * 16.16 fixed-point DDA stepping, local-space transposed lighting, and a cached cel-shading LUT.
  */
 export function drawVolumeInverse(stage, vol, inst, ctx) {
-  const { aw, ah, buf32, zBuf, idBuf, emiBuf } = stage;
-  const { w, l, h, strideZ, occ, rgb, norm, mat, emi, sliceBounds, sliceNonEmpty } = vol;
+  const { w, l, h, strideZ, sliceBounds, sliceNonEmpty, boundsXZ, nonEmptyXZ, boundsYZ, nonEmptyYZ } = vol;
   const {
     M, bx, by, bz, partId = 1,
     sliceSpread = 1.0, spreadZ0 = 0.0,
     swayX = 0.0, swayY = 0.0, swayPow = 1.85,
   } = inst;
   const { originX, originY, squash = 0.68, lift = 1.0, light, shadeFn = defaultShadeVoxel } = ctx;
-  const { sinE, cosE } = light;
 
   const isSpread = sliceSpread > 1.05;
   const hasSway = Math.abs(swayX) > 0.02 || Math.abs(swayY) > 0.02;
-  const invH = 1.0 / Math.max(1, h - 1);
 
   const detXY = M[0] * (M[4] * squash - M[7] * lift) - M[1] * (M[3] * squash - M[6] * lift);
   const detXZ = M[0] * (M[5] * squash - M[8] * lift) - M[2] * (M[3] * squash - M[6] * lift);
   const detYZ = M[1] * (M[5] * squash - M[8] * lift) - M[2] * (M[4] * squash - M[7] * lift);
 
-  const useXY = isSpread || hasSway || (Math.abs(detXY) >= Math.abs(detXZ) && Math.abs(detXY) >= Math.abs(detYZ) && Math.abs(detXY) >= 0.16);
-  const useXZ = !useXY && Math.abs(detXZ) >= Math.abs(detYZ) && Math.abs(detXZ) >= 0.16;
-  const useYZ = !useXY && !useXZ && Math.abs(detYZ) >= 0.16;
-
-  if (useXY && Math.abs(detXY) >= 0.08) {
-    const A11 = M[0], A12 = M[1], A21 = M[3] * squash - M[6] * lift, A22 = M[4] * squash - M[7] * lift;
-    const invDet = 1.0 / detXY;
+  const aXY = Math.abs(detXY), aXZ = Math.abs(detXZ), aYZ = Math.abs(detYZ);
+  if (isSpread || hasSway || (aXY >= aXZ && aXY >= aYZ && aXY >= 0.16)) {
     const zStep = (!isSpread && (Math.abs(M[2]) > 0.30 || Math.abs(M[5] * squash - M[8] * lift) > 0.94)) ? 0.5 : 1.0;
-
-    for (let zf = 0; zf < h - 0.01; zf += zStep) {
-      const z = Math.min(h - 1, Math.floor(zf));
-      if (!sliceNonEmpty[z]) continue;
-      const zB = z * strideZ;
-      const depthBias = (zf - z) > 0.25 ? -0.25 : 0.0;
-      const bOff = z * 4;
-      const vx0 = sliceBounds[bOff], vx1 = sliceBounds[bOff + 1];
-      const vy0 = sliceBounds[bOff + 2], vy1 = sliceBounds[bOff + 3];
-
-      let swDx = 0, swDy = 0;
-      if (hasSway) {
-        const kSw = Math.pow(zf * invH, swayPow);
-        swDx = swayX * kSw;
-        swDy = swayY * kSw;
-      }
-
-      const wx0 = bx + M[2] * zf + swDx;
-      const wy0 = by + M[5] * zf + swDy;
-      let wz0 = bz + M[8] * zf;
-      if (isSpread) wz0 = spreadZ0 + (wz0 - spreadZ0) * sliceSpread;
-
-      const sx0 = originX + wx0, sy0 = originY + wy0 * squash - wz0 * lift;
-      const c0x = sx0 + A11 * vx0 + A12 * vy0, c0y = sy0 + A21 * vx0 + A22 * vy0;
-      const c1x = sx0 + A11 * vx1 + A12 * vy0, c1y = sy0 + A21 * vx1 + A22 * vy0;
-      const c2x = sx0 + A11 * vx0 + A12 * vy1, c2y = sy0 + A21 * vx0 + A22 * vy1;
-      const c3x = sx0 + A11 * vx1 + A12 * vy1, c3y = sy0 + A21 * vx1 + A22 * vy1;
-      const minX = Math.max(1, Math.floor(Math.min(c0x, c1x, c2x, c3x)));
-      const maxX = Math.min(aw - 2, Math.ceil(Math.max(c0x, c1x, c2x, c3x)));
-      const minY = Math.max(1, Math.floor(Math.min(c0y, c1y, c2y, c3y)));
-      const maxY = Math.min(ah - 2, Math.ceil(Math.max(c0y, c1y, c2y, c3y)));
-      if (minX > maxX || minY > maxY) continue;
-
-      const fullId = (partId << 7) | (isSpread ? (z & 127) : 0);
-      for (let py = minY; py <= maxY; py++) {
-        const dy = py - sy0, row = py * aw;
-        for (let px = minX; px <= maxX; px++) {
-          const dx = px - sx0;
-          const vx = Math.round((A22 * dx - A12 * dy) * invDet);
-          if (vx < vx0 || vx > vx1) continue;
-          const vy = Math.round((-A21 * dx + A11 * dy) * invDet);
-          if (vy < vy0 || vy > vy1) continue;
-          const vi = zB + vy * w + vx;
-          if (!occ[vi]) continue;
-          const wy = wy0 + M[3] * vx + M[4] * vy;
-          const wz = wz0 + M[6] * vx + M[7] * vy;
-          const depth = wy * cosE + wz * sinE + depthBias;
-          const idx = row + px;
-          if (depth > zBuf[idx]) {
-            zBuf[idx] = depth;
-            const ri = vi * 3;
-            const wnx = M[0] * norm[ri] + M[1] * norm[ri + 1] + M[2] * norm[ri + 2];
-            const wny = M[3] * norm[ri] + M[4] * norm[ri + 1] + M[5] * norm[ri + 2];
-            const wnz = M[6] * norm[ri] + M[7] * norm[ri + 1] + M[8] * norm[ri + 2];
-            buf32[idx] = shadeFn(rgb[ri], rgb[ri + 1], rgb[ri + 2], wnx, wny, wnz, mat[vi], emi[vi], light);
-            idBuf[idx] = fullId;
-            emiBuf[idx] = emi[vi];
-          }
-        }
-      }
-    }
-    return;
-  }
-
-  if (useXZ) {
-    const A11 = M[0], A12 = M[2], A21 = M[3] * squash - M[6] * lift, A22 = M[5] * squash - M[8] * lift;
-    const invDet = 1.0 / detXZ;
-    for (let yf = 0; yf < l - 0.01; yf += 0.5) {
-      const y = Math.min(l - 1, Math.floor(yf));
-      const wx0 = bx + M[1] * yf, wy0 = by + M[4] * yf, wz0 = bz + M[7] * yf;
-      const sx0 = originX + wx0, sy0 = originY + wy0 * squash - wz0 * lift;
-      const c1x = sx0 + A11 * (w - 1), c1y = sy0 + A21 * (w - 1);
-      const c2x = sx0 + A12 * (h - 1), c2y = sy0 + A22 * (h - 1);
-      const c3x = c1x + A12 * (h - 1), c3y = c1y + A22 * (h - 1);
-      const minX = Math.max(1, Math.floor(Math.min(sx0, c1x, c2x, c3x)) - 1);
-      const maxX = Math.min(aw - 2, Math.ceil(Math.max(sx0, c1x, c2x, c3x)) + 1);
-      const minY = Math.max(1, Math.floor(Math.min(sy0, c1y, c2y, c3y)) - 1);
-      const maxY = Math.min(ah - 2, Math.ceil(Math.max(sy0, c1y, c2y, c3y)) + 1);
-      if (minX > maxX || minY > maxY) continue;
-      for (let py = minY; py <= maxY; py++) {
-        const dy = py - sy0, row = py * aw;
-        for (let px = minX; px <= maxX; px++) {
-          const dx = px - sx0;
-          const vx = Math.round((A22 * dx - A12 * dy) * invDet);
-          if (vx < 0 || vx >= w) continue;
-          const vz = Math.round((-A21 * dx + A11 * dy) * invDet);
-          if (vz < 0 || vz >= h) continue;
-          const vi = vz * strideZ + y * w + vx;
-          if (!occ[vi]) continue;
-          const wy = wy0 + M[3] * vx + M[5] * vz, wz = wz0 + M[6] * vx + M[8] * vz;
-          const depth = wy * cosE + wz * sinE, idx = row + px;
-          if (depth > zBuf[idx]) {
-            zBuf[idx] = depth;
-            const ri = vi * 3;
-            const wnx = M[0] * norm[ri] + M[1] * norm[ri + 1] + M[2] * norm[ri + 2];
-            const wny = M[3] * norm[ri] + M[4] * norm[ri + 1] + M[5] * norm[ri + 2];
-            const wnz = M[6] * norm[ri] + M[7] * norm[ri + 1] + M[8] * norm[ri + 2];
-            buf32[idx] = shadeFn(rgb[ri], rgb[ri + 1], rgb[ri + 2], wnx, wny, wnz, mat[vi], emi[vi], light);
-            idBuf[idx] = partId << 7;
-            emiBuf[idx] = emi[vi];
-          }
-        }
-      }
-    }
-    return;
-  }
-
-  if (useYZ) {
-    const A11 = M[1], A12 = M[2], A21 = M[4] * squash - M[7] * lift, A22 = M[5] * squash - M[8] * lift;
-    const invDet = 1.0 / detYZ;
-    for (let xf = 0; xf < w - 0.01; xf += 0.5) {
-      const x = Math.min(w - 1, Math.floor(xf));
-      const wx0 = bx + M[0] * xf, wy0 = by + M[3] * xf, wz0 = bz + M[6] * xf;
-      const sx0 = originX + wx0, sy0 = originY + wy0 * squash - wz0 * lift;
-      const c1x = sx0 + A11 * (l - 1), c1y = sy0 + A21 * (l - 1);
-      const c2x = sx0 + A12 * (h - 1), c2y = sy0 + A22 * (h - 1);
-      const c3x = c1x + A12 * (h - 1), c3y = c1y + A22 * (h - 1);
-      const minX = Math.max(1, Math.floor(Math.min(sx0, c1x, c2x, c3x)) - 1);
-      const maxX = Math.min(aw - 2, Math.ceil(Math.max(sx0, c1x, c2x, c3x)) + 1);
-      const minY = Math.max(1, Math.floor(Math.min(sy0, c1y, c2y, c3y)) - 1);
-      const maxY = Math.min(ah - 2, Math.ceil(Math.max(sy0, c1y, c2y, c3y)) + 1);
-      if (minX > maxX || minY > maxY) continue;
-      for (let py = minY; py <= maxY; py++) {
-        const dy = py - sy0, row = py * aw;
-        for (let px = minX; px <= maxX; px++) {
-          const dx = px - sx0;
-          const vy = Math.round((A22 * dx - A12 * dy) * invDet);
-          if (vy < 0 || vy >= l) continue;
-          const vz = Math.round((-A21 * dx + A11 * dy) * invDet);
-          if (vz < 0 || vz >= h) continue;
-          const vi = vz * strideZ + vy * w + x;
-          if (!occ[vi]) continue;
-          const wy = wy0 + M[4] * vy + M[5] * vz, wz = wz0 + M[7] * vy + M[8] * vz;
-          const depth = wy * cosE + wz * sinE, idx = row + px;
-          if (depth > zBuf[idx]) {
-            zBuf[idx] = depth;
-            const ri = vi * 3;
-            const wnx = M[0] * norm[ri] + M[1] * norm[ri + 1] + M[2] * norm[ri + 2];
-            const wny = M[3] * norm[ri] + M[4] * norm[ri + 1] + M[5] * norm[ri + 2];
-            const wnz = M[6] * norm[ri] + M[7] * norm[ri + 1] + M[8] * norm[ri + 2];
-            buf32[idx] = shadeFn(rgb[ri], rgb[ri + 1], rgb[ri + 2], wnx, wny, wnz, mat[vi], emi[vi], light);
-            idBuf[idx] = partId << 7;
-            emiBuf[idx] = emi[vi];
-          }
-        }
-      }
-    }
+    rasterSlicePlane(stage, vol, M, bx, by, bz, partId, originX, originY, squash, lift, light, shadeFn,
+      0, 1, 2, h, zStep, 1, w, strideZ, sliceBounds, sliceNonEmpty, isSpread, spreadZ0, sliceSpread, hasSway, swayX, swayY, swayPow);
+  } else if (aXZ >= aYZ && aXZ >= 0.16) {
+    const yStep = (Math.abs(M[1]) > 0.30 || Math.abs(M[4] * squash - M[7] * lift) > 0.94) ? 0.5 : 1.0;
+    rasterSlicePlane(stage, vol, M, bx, by, bz, partId, originX, originY, squash, lift, light, shadeFn,
+      0, 2, 1, l, yStep, 1, strideZ, w, boundsXZ, nonEmptyXZ, false, 0, 1, false, 0, 0, 1.85);
+  } else if (aYZ >= 0.16) {
+    const xStep = (Math.abs(M[0]) > 0.30 || Math.abs(M[3] * squash - M[6] * lift) > 0.94) ? 0.5 : 1.0;
+    rasterSlicePlane(stage, vol, M, bx, by, bz, partId, originX, originY, squash, lift, light, shadeFn,
+      1, 2, 0, w, xStep, w, strideZ, 1, boundsYZ, nonEmptyYZ, false, 0, 1, false, 0, 0, 1.85);
   }
 }
 
@@ -494,6 +817,7 @@ export function drawProjectedShadow(stage, instances, {
 } = {}) {
   const { aw, ah, buf32, shBuf } = stage;
   shBuf.fill(0);
+  let sMinX = aw, sMinY = ah, sMaxX = -1, sMaxY = -1;
   for (let ii = 0; ii < instances.length; ii++) {
     const inst = instances[ii];
     const { vol, M, bx, by, bz, sliceSpread = 1.0, spreadZ0 = 0.0, swayX = 0.0, swayY = 0.0, swayPow = 1.85 } = inst;
@@ -518,18 +842,24 @@ export function drawProjectedShadow(stage, instances, {
         const val = wz < 9 ? 2 : 1;
         const idx = syp * aw + sxp;
         if (val > shBuf[idx]) shBuf[idx] = val;
+        if (sxp < sMinX) sMinX = sxp;
+        if (sxp > sMaxX) sMaxX = sxp;
+        if (syp < sMinY) sMinY = syp;
+        if (syp > sMaxY) sMaxY = syp;
       }
     }
   }
-  for (let py = 0; py < ah; py++) {
+  if (sMaxX < sMinX) return;
+  for (let py = sMinY; py <= sMaxY; py++) {
     const row = py * aw, bRow = (py & 3) << 2;
-    for (let px = 0; px < aw; px++) {
+    for (let px = sMinX; px <= sMaxX; px++) {
       const v = shBuf[row + px];
       if (!v) continue;
       if (dither && BAYER4[bRow | (px & 3)] >= (v === 2 ? 12 : 8)) continue;
       buf32[row + px] = v === 2 ? nearCol : farCol;
     }
   }
+  if (stage.markDirty) stage.markDirty(sMinX, sMinY, sMaxX, sMaxY);
 }
 
 export function applyOutlines(stage, {
@@ -540,12 +870,25 @@ export function applyOutlines(stage, {
   isSpread = false,
 } = {}) {
   const { aw, ah, buf32, zBuf, idBuf } = stage;
-  for (let y = 1; y < ah - 1; y++) {
+  const full = !!stage._dirtyAll || stage.dirtyX0 === undefined;
+  if (!full && (stage.dirtyX0 > stage.dirtyX1 || stage.dirtyY0 > stage.dirtyY1)) return;
+  const y0 = full ? 1 : Math.max(1, stage.dirtyY0 - 1);
+  const y1 = full ? ah - 2 : Math.min(ah - 2, stage.dirtyY1 + 1);
+  const x0 = full ? 1 : Math.max(1, stage.dirtyX0 - 1);
+  const x1 = full ? aw - 2 : Math.min(aw - 2, stage.dirtyX1 + 1);
+  let oMinX = aw, oMinY = ah, oMaxX = -1, oMaxY = -1;
+  for (let y = y0; y <= y1; y++) {
     const row = y * aw;
-    for (let x = 1; x < aw - 1; x++) {
+    for (let x = x0; x <= x1; x++) {
       const i = row + x, id = idBuf[i];
       if (id === 0) {
-        if (idBuf[i - 1] || idBuf[i + 1] || idBuf[i - aw] || idBuf[i + aw]) buf32[i] = outlineCol;
+        if ((idBuf[i - 1] || idBuf[i + 1] || idBuf[i - aw] || idBuf[i + aw]) && buf32[i] !== outlineCol) {
+          buf32[i] = outlineCol;
+          if (x < oMinX) oMinX = x;
+          if (x > oMaxX) oMaxX = x;
+          if (y < oMinY) oMinY = y;
+          if (y > oMaxY) oMaxY = y;
+        }
       } else {
         const pid = id >> 7;
         const nr = idBuf[i + 1], nb = idBuf[i + aw];
@@ -560,6 +903,166 @@ export function applyOutlines(stage, {
       }
     }
   }
+  if (oMaxX >= oMinX && stage.markDirty) stage.markDirty(oMinX, oMinY, oMaxX, oMaxY);
+}
+
+/**
+ * Pack the non-transparent pixels of `stage` into tight contiguous horizontal spans (zero empty-pixel
+ * overdraw on blit) with relative depths so cached sprites can still depth-interleave with other actors.
+ */
+export function bakeSpanSprite(stage, anchorX, anchorY, baseDepth = 0) {
+  const { aw, ah, buf32, zBuf, idBuf } = stage;
+  const ax = Math.round(anchorX), ay = Math.round(anchorY);
+  const full = !!stage._dirtyAll || stage.dirtyX0 === undefined;
+  const x0 = full ? 0 : Math.max(0, stage.dirtyX0);
+  const y0 = full ? 0 : Math.max(0, stage.dirtyY0);
+  const x1 = full ? aw - 1 : Math.min(aw - 1, stage.dirtyX1);
+  const y1 = full ? ah - 1 : Math.min(ah - 1, stage.dirtyY1);
+  const runsL = [];
+  const pxL = [];
+  const dzL = [];
+  let minDx = 1e9, minDy = 1e9, maxDx = -1e9, maxDy = -1e9;
+  for (let y = y0; y <= y1; y++) {
+    const row = y * aw;
+    let x = x0;
+    while (x <= x1) {
+      while (x <= x1 && (buf32[row + x] >>> 24) === 0) x++;
+      if (x > x1) break;
+      const xs = x;
+      while (x <= x1 && (buf32[row + x] >>> 24) !== 0) {
+        const i = row + x;
+        pxL.push(buf32[i]);
+        let z = zBuf[i];
+        if (idBuf[i] === 0 && z < -1e8) {
+          let nz = -Infinity;
+          if (x > 0 && idBuf[i - 1] !== 0 && zBuf[i - 1] > nz) nz = zBuf[i - 1];
+          if (x + 1 < aw && idBuf[i + 1] !== 0 && zBuf[i + 1] > nz) nz = zBuf[i + 1];
+          if (y > 0 && idBuf[i - aw] !== 0 && zBuf[i - aw] > nz) nz = zBuf[i - aw];
+          if (y + 1 < ah && idBuf[i + aw] !== 0 && zBuf[i + aw] > nz) nz = zBuf[i + aw];
+          z = nz > -1e8 ? nz : baseDepth;
+        }
+        dzL.push(z - baseDepth);
+        x++;
+      }
+      const len = x - xs;
+      const dy = y - ay, dx = xs - ax;
+      runsL.push(dy, dx, len);
+      if (dx < minDx) minDx = dx;
+      if (dx + len - 1 > maxDx) maxDx = dx + len - 1;
+      if (dy < minDy) minDy = dy;
+      if (dy > maxDy) maxDy = dy;
+    }
+  }
+  const empty = minDx > maxDx;
+  const rMinDx = empty ? 0 : minDx, rMinDy = empty ? 0 : minDy;
+  const rMaxDx = empty ? -1 : maxDx, rMaxDy = empty ? -1 : maxDy;
+  const wide = aw > 32767 || ah > 32767 || rMinDx < -32768 || rMaxDx > 32767 || rMinDy < -32768 || rMaxDy > 32767;
+  return {
+    runCount: runsL.length / 3,
+    runs: wide ? new Int32Array(runsL) : new Int16Array(runsL),
+    px: new Uint32Array(pxL),
+    dz: new Float32Array(dzL),
+    minDx: rMinDx,
+    minDy: rMinDy,
+    maxDx: rMaxDx,
+    maxDy: rMaxDy,
+  };
+}
+
+/**
+ * Lazy quantized-yaw sprite cache backed by span-packed RLE sprites.
+ * Renders each discrete angle once on first use, reducing N-slice stacks to 1 opaque-span blit.
+ */
+export function createTurntableCache(renderFn, { steps = 72, size = 128, anchorX = size >> 1, anchorY = size >> 1, outline = true, outlineOpts } = {}) {
+  if (!Number.isInteger(steps) || steps < 1) {
+    throw new RangeError(`createTurntableCache steps must be a positive integer, got ${steps}`);
+  }
+  const tau = Math.PI * 2;
+  const scratch = createStage(size, size);
+  const slots = new Array(steps).fill(null);
+  const invStep = steps / tau;
+  let misses = 0, hits = 0;
+  return {
+    steps,
+    get(angleRad) {
+      if (!Number.isFinite(angleRad)) {
+        throw new RangeError(`createTurntableCache.get angleRad must be finite, got ${angleRad}`);
+      }
+      let bi = Math.round((angleRad % tau) * invStep) % steps;
+      if (bi < 0) bi += steps;
+      let sp = slots[bi];
+      if (sp) { hits++; return sp; }
+      misses++;
+      scratch.clear(0);
+      const qAngle = (bi * tau) / steps;
+      renderFn(scratch, qAngle, anchorX, anchorY);
+      if (outline) applyOutlines(scratch, outlineOpts);
+      // Scan the full scratch stage on the one-time bake so direct buf32 writes and ignoreZ blits are captured.
+      scratch._dirtyAll = true;
+      sp = bakeSpanSprite(scratch, anchorX, anchorY, 0);
+      slots[bi] = sp;
+      return sp;
+    },
+    stats() { return { hits, misses, steps }; },
+  };
+}
+
+/**
+ * Blit a span-packed sprite into `stage` at integer `(x, y)`. Set `ignoreZ: true` when instances are
+ * already Y-sorted for pure opaque-run writes with zero depth reads/writes. Call `applyOutlines`
+ * before depth-tested blitting of pre-outlined cached sprites.
+ */
+export function blitCachedSprite(stage, sp, x, y, baseDepth = 0, { ignoreZ = false } = {}) {
+  const { aw, ah, buf32, zBuf, idBuf, emiBuf } = stage;
+  const cx = Math.round(x), cy = Math.round(y);
+  const bx0 = cx + sp.minDx, by0 = cy + sp.minDy, bx1 = cx + sp.maxDx, by1 = cy + sp.maxDy;
+  if (sp.runCount === 0 || !(bx1 >= 0 && by1 >= 0 && bx0 < aw && by0 < ah)) return;
+  const { runCount, runs, px, dz } = sp;
+  const inside = bx0 >= 0 && by0 >= 0 && bx1 < aw && by1 < ah;
+  let off = 0;
+  if (inside && ignoreZ) {
+    for (let r = 0; r < runCount; r++) {
+      const ro = r * 3;
+      const dst = (cy + runs[ro]) * aw + cx + runs[ro + 1];
+      const len = runs[ro + 2];
+      for (let k = 0; k < len; k++) buf32[dst + k] = px[off + k];
+      off += len;
+    }
+  } else if (inside) {
+    for (let r = 0; r < runCount; r++) {
+      const ro = r * 3;
+      const dst = (cy + runs[ro]) * aw + cx + runs[ro + 1];
+      const len = runs[ro + 2];
+      for (let k = 0; k < len; k++) {
+        const d = baseDepth + dz[off + k];
+        const di = dst + k;
+        if (d > zBuf[di]) { zBuf[di] = d; buf32[di] = px[off + k]; idBuf[di] = 0; emiBuf[di] = 0; }
+      }
+      off += len;
+    }
+  } else {
+    for (let r = 0; r < runCount; r++) {
+      const ro = r * 3;
+      const py = cy + runs[ro], len = runs[ro + 2];
+      if (py >= 0 && py < ah) {
+        const xs = cx + runs[ro + 1];
+        const k0 = xs < 0 ? -xs : 0;
+        const k1 = xs + len > aw ? aw - xs : len;
+        const row = py * aw + xs;
+        if (ignoreZ) {
+          for (let k = k0; k < k1; k++) buf32[row + k] = px[off + k];
+        } else {
+          for (let k = k0; k < k1; k++) {
+            const d = baseDepth + dz[off + k];
+            const di = row + k;
+            if (d > zBuf[di]) { zBuf[di] = d; buf32[di] = px[off + k]; idBuf[di] = 0; emiBuf[di] = 0; }
+          }
+        }
+      }
+      off += len;
+    }
+  }
+  if (!ignoreZ && stage.markDirty) stage.markDirty(bx0, by0, bx1, by1);
 }
 
 // ── 3. Analytical Sector-Clamped 2-Bone & 3-Bone Limb IK + World-Locked Gait ─────────────────────
@@ -1055,6 +1558,7 @@ export function blitVfxFrame(stage, sheet, frameIdx, cx, cy, depth, { scale = 1.
   const outH = Math.max(1, Math.round(fh * scale));
   const x0 = Math.round(cx - ax * scale);
   const y0 = Math.round(cy - ay * scale);
+  if (!(x0 + outW > 0 && y0 + outH > 0 && x0 < aw && y0 < ah)) return;
   const invS = 1.0 / scale;
 
   for (let dy = 0; dy < outH; dy++) {
@@ -1070,11 +1574,12 @@ export function blitVfxFrame(stage, sheet, frameIdx, cx, cy, depth, { scale = 1.
       const si = sRow + sx;
       if (!fr.occ[si]) continue;
       const di = dRow + px;
-      if (!ignoreZ && depth <= zBuf[di]) continue;
+      if (!ignoreZ && !(depth > zBuf[di])) continue;
       if (!ignoreZ) zBuf[di] = depth;
       buf32[di] = fr.px32[si];
     }
   }
+  if (stage.markDirty) stage.markDirty(x0, y0, x0 + outW - 1, y0 + outH - 1);
 }
 
 export function auditKinematics(samples, dt) {
